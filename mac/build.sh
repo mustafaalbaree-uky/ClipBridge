@@ -39,7 +39,29 @@ fi
 echo
 echo "Built dist/ClipBridge.app"
 
+# Installing quits the running app, and a note being recorded at that moment
+# is cut off where it stands. On 1 Dec 2026 that ended two minutes of dictation
+# mid sentence. So the install waits for the recorder to be idle. A note that
+# is only being transcribed is safe: it stays in pending and is picked up
+# again at the next launch.
+wait_for_recorder() {
+    local partial="${CLIPBRIDGE_PENDING:-$HOME/.clipbridge/pending}/partial"
+    local waited=0
+    while find "$partial" -name '*.wav' 2>/dev/null | grep -q .; do
+        if [ "$waited" -eq 0 ]; then
+            echo "A note is being recorded. Waiting for it to finish before restarting ClipBridge."
+        fi
+        sleep 2
+        waited=$((waited + 2))
+        if [ "$waited" -ge 900 ]; then
+            echo "Still recording after 15 minutes. Not installed. Run ./build.sh --install again."
+            return 1
+        fi
+    done
+}
+
 if [ "${1:-}" = "--install" ]; then
+    wait_for_recorder
     osascript -e 'quit app "ClipBridge"' 2>/dev/null || true
     sleep 1
     # a polite quit can be ignored; make sure the old instance is really

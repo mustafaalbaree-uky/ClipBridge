@@ -80,6 +80,10 @@ Menu:
                      queue stopped by something else being copied
     Recent Notes     the last five, by date and time; click one to copy
                      its transcript back to the clipboard
+    Name Speakers    when checked, a note with more than one voice in it
+                     opens a page that plays each voice and takes a name,
+                     and saves a transcript split by speaker to Downloads.
+                     Only shown when the speakers tool is installed
     Notes Folder     open the folder holding transcribed recordings
     Retry Pending    transcribe saved notes now instead of waiting
     Auto: ON         toggle background polling
@@ -274,6 +278,13 @@ PARTIAL_DIR       = PENDING_DIR / 'partial'
 # transcript so a bad one can be run again, rather than the recording being
 # the thing that is lost.
 NOTES_DIR         = Path.home() / '.clipbridge' / 'notes'
+# The speakers tool: finds the voices in a recording on this machine, plays
+# them on a local page and takes a name for each. It is a separate program
+# (speakers_tool in the config, default ~/Code/speakers/speakers), and the
+# menu item for it only exists when that file does.
+SPEAKERS_TOOL     = Path(_cfg.get('speakers_tool')
+                         or Path.home() / 'Code' / 'speakers' / 'speakers').expanduser()
+PREFS_PATH        = Path.home() / '.clipbridge' / 'prefs.json'
 # One file per pinned note, named by its marker number, read by pin_hook.py.
 PINS_DIR          = Path.home() / '.clipbridge' / 'pins'
 PINS_KEEP_DAYS    = 2
@@ -627,6 +638,35 @@ def _dead_input_message():
     return message
 
 
+def _mend_wav(path):
+    """Write the real sizes into the header of a recording whose recorder was
+    killed. AVAudioRecorder fills in the two size fields when it stops, so a
+    file it never got to stop still says it holds no audio: every reader that
+    trusts the header gets nothing from it, whisper.cpp refuses it outright,
+    and the note is filed with an empty transcript while the speech sits in
+    the file untouched. That happened on 1 Dec 2026 to a two minute note cut
+    off by a reinstall. The audio after the header is sound, so only the
+    sizes are corrected, from the length of the file itself."""
+    try:
+        size = path.stat().st_size
+        with open(path, 'r+b') as f:
+            head = f.read(min(size, 65536))
+            if head[:4] != b'RIFF' or head[8:12] != b'WAVE':
+                return
+            pos = 12
+            while pos + 8 <= len(head):
+                length = int.from_bytes(head[pos + 4:pos + 8], 'little')
+                if head[pos:pos + 4] == b'data':
+                    f.seek(4)
+                    f.write((size - 8).to_bytes(4, 'little'))
+                    f.seek(pos + 4)
+                    f.write((size - pos - 8).to_bytes(4, 'little'))
+                    return
+                pos += 8 + length + (length & 1)
+    except Exception:
+        pass
+
+
 def _recover_part_files():
     """A file left in PARTIAL_DIR means the app died mid recording. Promote it
     so the retry sweep transcribes it instead of leaving it to rot. The .rec
@@ -638,6 +678,8 @@ def _recover_part_files():
                          for p in _glob(PENDING_DIR, '*.rec')]):
         try:
             if part.stat().st_size >= WAV_MIN_BYTES:
+                if part.suffix == '.wav':
+                    _mend_wav(part)
                 part.rename(final)
             else:
                 part.unlink()
@@ -666,6 +708,52 @@ def _discard_pending(path):
         pass
 
 
+def _pref(key, default=False):
+    """One saved menu choice. prefs.json is shared with loginitem, which
+    keeps the keys it does not own."""
+    try:
+        return json.loads(PREFS_PATH.read_text(encoding='utf-8')).get(key, default)
+    except Exception:
+        return default
+
+
+def _set_pref(key, value):
+    try:
+        prefs = json.loads(PREFS_PATH.read_text(encoding='utf-8')) if PREFS_PATH.is_file() else {}
+    except Exception:
+        prefs = {}
+    if not isinstance(prefs, dict):
+        prefs = {}
+    prefs[key] = value
+    try:
+        PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PREFS_PATH.write_text(json.dumps(prefs, indent=2) + '\n', encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _name_speakers(kept):
+    """Hand a filed note to the speakers tool, when Name Speakers is checked.
+    The tool listens for voices first and stops there if it hears one, so a
+    note dictated alone costs a few seconds and opens nothing. With more than
+    one voice it gets the words again with a time on each (whisper.cpp, on
+    this machine, like the note itself) and opens its naming page.
+
+    It runs as its own process and is never waited for: the note is already
+    on the clipboard by the time this is called, and nothing here may hold
+    that up or take it down."""
+    if not _pref('name_speakers') or not SPEAKERS_TOOL.is_file():
+        return
+    try:
+        log = open(Path.home() / '.clipbridge' / 'speakers.log', 'a', encoding='utf-8')
+        subprocess.Popen([str(SPEAKERS_TOOL), str(kept), '--local', '--if-many',
+                          '--out', str(Path.home() / 'Downloads')],
+                         stdout=subprocess.DEVNULL, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        _debug_line(f'name speakers: could not start: {e}')
+
+
 def _keep_note(path, text=None):
     """File a note whose text came back: the audio moves into NOTES_DIR and
     the transcript is written beside it. Keeping the text is what lets a note
@@ -683,6 +771,8 @@ def _keep_note(path, text=None):
         path.rename(kept)
         _write_note_text(kept, text)
         _prune_notes()
+        if text and text.strip():
+            _name_speakers(kept)
         return kept
     except Exception:
         _discard_pending(path)
@@ -1021,6 +1111,11 @@ class ClipBridge(rumps.App):
                                      callback=self._open_notes),
                       rumps.MenuItem('Retry Pending',
                                      callback=self._retry_now)]
+            if SPEAKERS_TOOL.is_file():
+                self._speakers_item = rumps.MenuItem(
+                    'Name Speakers', callback=self._toggle_speakers)
+                self._speakers_item.state = 1 if _pref('name_speakers') else 0
+                items.append(self._speakers_item)
         else:
             self._next_item   = None
             self._notes_item  = None
@@ -1291,6 +1386,13 @@ class ClipBridge(rumps.App):
     def _toggle_auto(self, item):
         self._auto = not self._auto
         item.title = f'Auto: {"ON" if self._auto else "OFF"}'
+
+    def _toggle_speakers(self, item):
+        """Name Speakers on or off. Read from prefs.json each time a note is
+        filed, so unchecking it stops the next note from being handed over."""
+        on = not _pref('name_speakers')
+        _set_pref('name_speakers', on)
+        item.state = 1 if on else 0
 
     # ── Open at login ──────────────────────────────────────────────────────
 

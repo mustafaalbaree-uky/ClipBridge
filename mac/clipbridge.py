@@ -1038,7 +1038,7 @@ class _Note:
     that shows where it is."""
     __slots__ = ('pill', 'state', 'text', 'held', 'pin', 'missed', 'dictate',
                  'stopped_at', 'type_on_ready',
-                 'pane', 'pane_found')
+                 'pane', 'pane_found', 'pane_pin')
 
     def __init__(self, pill):
         self.pill  = pill
@@ -1060,6 +1060,7 @@ class _Note:
         # pane_found is set once the lookup is over, pane None if it failed
         self.pane = None
         self.pane_found = None
+        self.pane_pin = None    # (number, marker) typed into that pane
 
 
 class _NoPill:
@@ -1912,18 +1913,23 @@ class ClipBridge(rumps.App):
     def _find_pane(self, note):
         found = threading.Event()
         note.pane_found = found
-        number = len([n for n in self._notes
-                      if n.pane_found is not None and n is not note]) + 1
+        number = _next_pin_number()
+        marker = f'\u27e6\u25c9 voice note {number}\u27e7'
 
         def run():
             pane = pin.GhosttyPane.front()
-            if pane is not None:
+            if pane is not None and pane.paste(marker):
                 pane.number = number
+                note.pane_pin = (number, marker)
+                _write_pin(number, 'pending')
                 pane.mark('recording' if note.state == 'recording'
                           else 'transcribing')
+            else:
+                pane = None
             note.pane = pane
             found.set()
-            _debug_line(f'ghostty pane for note: {pane.id if pane else None}')
+            _debug_line(f'ghostty pane for {marker}: '
+                        f'{pane.id if pane else None}')
         threading.Thread(target=run, daemon=True).start()
 
     def _mark_pane(self, note):
@@ -1949,6 +1955,9 @@ class ClipBridge(rumps.App):
             pane = note.pane
             if pane is None:
                 return
+            if note.pane_pin is not None:
+                # the marker stays in the box; the hook says what happened
+                _write_pin(note.pane_pin[0], 'failed', waiting=True)
             others = _on_main_result(lambda: self._pane_notes(pane.id))
             if others:
                 others[0].pane.mark(others[0].state)
@@ -1977,7 +1986,13 @@ class ClipBridge(rumps.App):
                 result = note.pin.type_now(note.text, None, _debug_line) \
                     if pin.trusted() else None
             else:
-                result = pane.deliver(note.text, send, _debug_line)
+                number, marker = note.pane_pin
+                note.pin.marker, note.pin.number = marker, number
+                _write_pin(number, 'ready', note.text)
+                pane.mark('ready')
+                result = pane.swap(marker, note.text, send,
+                                   gone=lambda: _pin_sent(number),
+                                   log=_debug_line)
                 _debug_line(f'ghostty pane {pane.id}: {result}')
                 others = _on_main_result(lambda: self._pane_notes(pane.id))
                 if others:

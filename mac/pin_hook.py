@@ -26,7 +26,8 @@ from pathlib import Path
 
 PINS_DIR = Path.home() / '.clipbridge' / 'pins'
 WAIT_SEC = 110
-MARKER   = re.compile('⟦note (\\d+)⟧')
+# ⟦note 3⟧, or ⟦◉ voice note 3⟧ as typed into a Ghostty pane
+MARKER   = re.compile('⟦(?:◉ voice )?note (\\d+)⟧')
 
 
 def _read(number):
@@ -56,7 +57,9 @@ def main():
         data = json.loads(sys.stdin.buffer.read().decode('utf-8'))
     except Exception:
         return
-    numbers = list(dict.fromkeys(MARKER.findall(data.get('prompt') or '')))
+    found   = list(MARKER.finditer(data.get('prompt') or ''))
+    numbers = list(dict.fromkeys(m.group(1) for m in found))
+    spelled = {m.group(1): m.group(0) for m in found}
     if not numbers:
         return
     records  = {}
@@ -78,7 +81,7 @@ def main():
 
     parts = []
     for n in numbers:
-        marker = f'⟦note {n}⟧'
+        marker = spelled.get(n, f'⟦note {n}⟧')
         rec = records.get(n)
         if isinstance(rec, dict) and rec.get('state') == 'ready' and rec.get('text'):
             parts.append(f'{marker} in the prompt is a placeholder for a voice '

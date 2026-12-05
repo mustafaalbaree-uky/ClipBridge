@@ -607,8 +607,9 @@ def _ghostty(lines, *args, timeout=_TAB_TIMEOUT):
 class GhosttyPane:
     """One Ghostty pane, addressed by its id."""
 
-    def __init__(self, pane_id):
+    def __init__(self, pane_id, pid=None):
         self.id = pane_id
+        self.pid = pid          # Ghostty's process, for reading the screen
         self.number = 1
 
     @classmethod
@@ -620,7 +621,7 @@ class GhosttyPane:
         found = _ghostty(['tell application "Ghostty" to return id of '
                           'focused terminal of selected tab of front window'],
                          timeout=_TAB_ASK_SEC)
-        return cls(found) if found else None
+        return cls(found, _front_pid()) if found else None
 
     def _title(self, title):
         return _ghostty(['tell application "Ghostty" to perform action '
@@ -647,6 +648,190 @@ class GhosttyPane:
         return _ghostty(['tell application "Ghostty" to send key "enter" '
                          'to terminal id (item 1 of argv)'],
                         self.id) is not None
+
+    # ── a marker typed into the pane and swapped in place ──────────────────
+    # Ghostty does not report the cursor. To find it, one throwaway character
+    # (PROBE) is pasted at the cursor and looked for on the screen, then
+    # taken out again. That gives how far the cursor is from the marker, so
+    # the arrow keys can bring it right before the marker's last character,
+    # checked with the probe again. From there the marker is swapped for the
+    # transcript and the cursor goes back to where it was among your words.
+
+    PROBE = '\u2042'
+
+    def paste(self, text):
+        return _ghostty(['tell application "Ghostty" to input text (item 1 of '
+                         'argv) to terminal id (item 2 of argv)'],
+                        text, self.id) is not None
+
+    def keys(self, name, times=1):
+        if times <= 0:
+            return True
+        return _ghostty(['tell application "Ghostty"',
+                         'set t to terminal id (item 1 of argv)',
+                         'repeat (item 3 of argv as integer) times',
+                         'send key (item 2 of argv) to t',
+                         'end repeat', 'end tell'],
+                        self.id, name, str(int(times))) is not None
+
+    def is_current(self):
+        """Whether this is the focused pane of Ghostty's front window, the
+        one whose screen accessibility reads, Ghostty in front or not."""
+        return _ghostty(['tell application "Ghostty" to return id of '
+                         'focused terminal of selected tab of front window']) \
+            == self.id
+
+    def _box(self):
+        """The input box of this pane, or None when it cannot be read."""
+        value = self._box_screen()
+        return input_box(value)[0] if value is not None else None
+
+    def _settled_box(self, want, timeout):
+        """The box once want(box) holds and the box has stayed the same
+        for a moment, or None."""
+        deadline = time.time() + timeout
+        last, since = None, time.time()
+        while time.time() < deadline:
+            time.sleep(0.05)
+            box = self._box()
+            if box is None or not want(box):
+                last = None
+                continue
+            if box != last:
+                last, since = box, time.time()
+            elif time.time() - since >= 0.15:
+                return box
+        return None
+
+    @staticmethod
+    def _marker_re(marker):
+        return re.compile(r'\s+'.join(re.escape(w) for w in marker.split(' ')))
+
+    @staticmethod
+    def _span(text):
+        """How many arrow presses cover text off the screen: line breaks
+        and indents a wrap put on screen are not in the input."""
+        return len(re.sub(r'\n[ \u00a0]*', '', text))
+
+    def _swap_once(self, marker, text, log=None):
+        """'delivered', 'retry' with nothing changed, or 'stuck' when the
+        probe went in and was never seen."""
+        find = self._marker_re(marker)
+        probe = self.PROBE
+        if not self.paste(probe):
+            return 'retry'
+        box = self._settled_box(lambda b: probe in b, 3.0)
+        if box is None:
+            return 'stuck'
+        moved = 0
+        for _ in range(6):
+            plain = box.replace(probe, '')
+            cursor = box.find(probe)
+            m = find.search(plain)
+            if m is None:
+                break
+            target = m.end() - 1          # just before the closing bracket
+            if cursor == target:
+                break
+            self.keys('backspace')
+            if cursor < target:
+                step = max(1, self._span(plain[cursor:target]))
+                self.keys('arrowRight', step)
+                moved += step
+            else:
+                step = max(1, self._span(plain[target:cursor]))
+                self.keys('arrowLeft', step)
+                moved -= step
+            before = box
+            self.paste(probe)
+            box = self._settled_box(lambda b: probe in b and b != before, 3.0) \
+                or self._settled_box(lambda b: probe in b, 1.0)
+            if box is None:
+                return 'stuck'
+        else:
+            m = None
+        plain = box.replace(probe, '')
+        m = find.search(plain)
+        if m is None or box.find(probe) != m.end() - 1:
+            # could not get next to it: take the probe out, put the cursor back
+            self.keys('backspace')
+            if moved > 0:
+                self.keys('arrowLeft', moved)
+            elif moved < 0:
+                self.keys('arrowRight', -moved)
+            if log:
+                log(f'ghostty pane {self.id}: cursor not brought to {marker}')
+            return 'retry'
+        self.keys('backspace')
+        self.keys('arrowRight')
+        moved += 1
+        self.keys('backspace', len(marker))
+        text = flat(text)
+        self.paste(text)
+        if moved < 0:
+            self.keys('arrowRight', -moved)
+        elif moved > 0 and len(text) < 700:
+            # a long paste can be folded into one [Pasted text] chip, and
+            # then arrow presses would not cross it as counted
+            self.keys('arrowLeft', moved - len(marker) + len(text))
+        return 'delivered'
+
+    def swap(self, marker, text, send=False, gone=None, log=None,
+             wait_sec=1800):
+        """Swap marker for text once this pane can be read and its box has
+        held still, which can wait while you are in another tab. One of the
+        results on Pin: 'hook' when the prompt went with the marker in it,
+        or the wait ran out, which pin_hook.py covers."""
+        deadline = time.time() + wait_sec
+        find = self._marker_re(marker)
+        last, since, tries = None, time.time(), 0
+        while time.time() < deadline:
+            if gone is not None and gone():
+                return 'hook'
+            time.sleep(0.2)
+            box = self._box()
+            if box is None or not find.search(box):
+                last = None
+                continue
+            if box != last:
+                last, since = box, time.time()
+                continue
+            if time.time() - since < 1.0:
+                continue
+            outcome = self._swap_once(marker, text, log)
+            if log:
+                log(f'ghostty pane {self.id}: swap {outcome}')
+            if outcome == 'delivered':
+                if not send:
+                    return 'pasted'
+                return self._send_after(text)
+            if outcome == 'stuck':
+                return 'hook'
+            tries += 1
+            if tries >= 3:
+                return 'hook'
+            last = None
+        return 'hook'
+
+    def _send_after(self, text):
+        looking_for = _tail(flat(text))
+        read = lambda: (self._box_screen() or None)
+        box = self._box() or ''
+        if not self._enter():
+            return 'unsent'
+        return 'sent' if _sent_from_box(read, self._enter, looking_for, box) \
+            else 'pressed'
+
+    def _box_screen(self):
+        """The whole screen of this pane, or None."""
+        if self.pid is None or not self.is_current():
+            return None
+        try:
+            app = AS.AXUIElementCreateApplication(self.pid)
+            value = _attr(_attr(app, 'AXFocusedUIElement'), 'AXValue')
+        except Exception:
+            return None
+        return value if isinstance(value, str) else None
 
     def deliver(self, text, send=False, log=None):
         """Paste text into the pane, then press Return for a note that

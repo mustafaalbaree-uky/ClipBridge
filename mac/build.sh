@@ -60,8 +60,29 @@ wait_for_recorder() {
     done
 }
 
+# A note still being transcribed survives the restart in pending, but the new
+# instance picks it up silently a little later. So the install also waits for
+# notes saved in the last 20 minutes to leave pending, up to 5 minutes; an
+# older one is a note that failed and is waiting on the network.
+wait_for_transcribing() {
+    local pending="${CLIPBRIDGE_PENDING:-$HOME/.clipbridge/pending}"
+    local waited=0
+    while find "$pending" -maxdepth 1 -name '*.wav' -mmin -20 2>/dev/null | grep -q .; do
+        if [ "$waited" -eq 0 ]; then
+            echo "A note is being transcribed. Waiting for it before restarting ClipBridge."
+        fi
+        sleep 2
+        waited=$((waited + 2))
+        if [ "$waited" -ge 300 ]; then
+            echo "Still transcribing after 5 minutes. Restarting anyway; the note stays in pending."
+            return 0
+        fi
+    done
+}
+
 if [ "${1:-}" = "--install" ]; then
     wait_for_recorder
+    wait_for_transcribing
     osascript -e 'quit app "ClipBridge"' 2>/dev/null || true
     sleep 1
     # a polite quit can be ignored; make sure the old instance is really

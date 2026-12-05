@@ -2220,12 +2220,27 @@ class ClipBridge(rumps.App):
             except Exception:
                 _discard_pending(path)   # unreadable, retrying cannot help
                 continue
+            # a timed sweep shows the note in flight the way a live one is
+            # shown: a Transcribing pill and the menu bar ellipsis
+            shown = None
+            if pill is None:
+                shown = _on_main_result(self._pill)
+                if shown is not None:
+                    _on_main(shown.processing)
+                self._replaying = True
+                _on_main(self._refresh_icon)
             try:
                 text = _transcribe(path)
             except Exception as e:
                 _debug_line(f'retry failed on {path.name}: {e}')
                 error = e
+                if shown is not None:
+                    _on_main(shown.failed, f'Saved note not transcribed: {e}')
                 break
+            finally:
+                if pill is None:
+                    self._replaying = False
+                    _on_main(self._refresh_icon)
             _keep_note(path, text)
             _on_main(self._rebuild_notes_menu)
             if text:
@@ -2234,12 +2249,14 @@ class ClipBridge(rumps.App):
                 _copy(text)
                 if pill is None:
                     _notify(text, title='Recovered voice note')
+                    if shown is not None:
+                        _on_main(shown.copied, text)
             else:
                 heard_nothing += 1
+                if shown is not None:
+                    _on_main(shown.flash, 'Nothing heard.')
         if pill is None:
-            if recovered:
-                self._hud_flash(f'Recovered {recovered} saved note'
-                                f'{"s" if recovered > 1 else ""}')
+            pass    # each note already showed in a pill of its own
         elif error is not None:
             if recovered:
                 pill.failed(f'Recovered {recovered}, then failed: {error}')

@@ -4,6 +4,14 @@ This file is written for an AI coding assistant (Claude Code or similar) that ha
 
 What they are getting: free, private dictation. They press a hotkey, speak, press it again, and a few seconds later the transcript is on their clipboard, ready to paste anywhere. Transcription runs on their own Mac with whisper.cpp and the `large-v3-turbo` model. Nothing is uploaded, there is no account, and it costs nothing.
 
+With no AI assistant on the Mac, a person can do steps 1 to 6 by pasting one line into Terminal, then carry on from step 7:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/mustafaalbaree-uky/ClipBridge/main/install.sh)"
+```
+
+That script asks for the Mac's login password in the Terminal window, which an assistant's own shell cannot answer, so as an assistant follow the steps below instead.
+
 What they are **not** getting, and you should not set up: the clipboard sync between devices (Supabase), the Windows app, the iPhone Shortcut, the Cloudflare worker, or a Groq key. ClipBridge runs as voice notes only when there is no Supabase config, which is exactly what is wanted here. Do not create a `supabase_url` or `supabase_anon_key` entry.
 
 ## How to work with the person
@@ -80,10 +88,10 @@ Check it started:
 
 ```bash
 pgrep -fl ClipBridge.app
-cat ~/.clipbridge/mac_debug.log | tail -5
+grep -E '"(can_record|sync|local_asr)"' ~/.clipbridge/mac_debug.log
 ```
 
-The log line should show `'can_record': True` and `'sync': False`. If `can_record` is False, look at the `local_asr` field in the same line: it says what is missing (usually the model file or `whisper-cli`).
+The log should show `"can_record": true` and `"sync": false`. If `can_record` is false, the `local_asr` line says what is missing (usually the model file or `whisper-cli`).
 
 If an alert says "Nothing to run", whisper.cpp or the model is missing: redo steps 3 and 5, then open the app again with `open /Applications/ClipBridge.app`.
 

@@ -49,7 +49,15 @@ Both desktop clients fix a cursor from the table before they start polling, so l
 
 ### Voice notes only (Mac, no accounts)
 
-ClipBridge also works as a dictation tool on its own: press a hotkey, speak, press it again, and the transcript is on your clipboard. That needs no Supabase project and no config file. Clone the repo, then:
+ClipBridge also works as a dictation tool on its own: press a hotkey, speak, press it again, and the transcript is on your clipboard. That needs no Supabase project and no config file. Paste this one line into Terminal:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/mustafaalbaree-uky/ClipBridge/main/install.sh)"
+```
+
+[`install.sh`](install.sh) installs Homebrew when the Mac has none (the one step that asks for the Mac's login password), then whisper.cpp, Python, the 1.6 GB speech model and the app itself, built on that Mac and put in `/Applications`. Each step checks what is already there, so the same line pasted again carries on after a failure, and later on it is the update. The first recording brings up the macOS microphone prompt.
+
+To do the same by hand, clone the repo, then:
 
 ```bash
 brew install whisper-cpp python@3.13

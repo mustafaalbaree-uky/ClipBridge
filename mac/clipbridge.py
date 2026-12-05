@@ -498,6 +498,19 @@ def _on_main(fn, *args):
         fn(*args)
 
 
+def _on_main_result(fn, timeout=5):
+    """fn() run on the main thread from a worker, or None on timeout."""
+    out, done = [None], threading.Event()
+
+    def run():
+        try:
+            out[0] = fn()
+        finally:
+            done.set()
+    _on_main(run)
+    return out[0] if done.wait(timeout) else None
+
+
 def _debug_line(msg):
     try:
         with open(Path.home() / '.clipbridge' / 'mac_debug.log', 'a', encoding='utf-8') as f:
@@ -1024,7 +1037,8 @@ class _Note:
     """One voice note between the hotkey and the clipboard, with the pill
     that shows where it is."""
     __slots__ = ('pill', 'state', 'text', 'held', 'pin', 'missed', 'dictate',
-                 'stopped_at', 'type_on_ready')
+                 'stopped_at', 'type_on_ready',
+                 'pane', 'pane_found')
 
     def __init__(self, pill):
         self.pill  = pill
@@ -1042,6 +1056,10 @@ class _Note:
         # a pin hotkey pressed in a terminal before the transcript existed:
         # typed at the cursor when it lands, True when Return follows
         self.type_on_ready = None
+        # the Ghostty pane such a note goes to, looked up off the main thread;
+        # pane_found is set once the lookup is over, pane None if it failed
+        self.pane = None
+        self.pane_found = None
 
 
 class _NoPill:
@@ -1556,6 +1574,7 @@ class ClipBridge(rumps.App):
             note.state = 'transcribing'
             note.pill.processing()
             self._refresh_icon()
+            self._mark_pane(note)
             threading.Thread(target=self._finish_note,
                              args=(note, rec, path), daemon=True).start()
 
@@ -1677,6 +1696,9 @@ class ClipBridge(rumps.App):
             return
         note.text  = text
         note.state = 'ready'
+        if note.pane_found is not None:
+            self._deliver_to_pane(note)
+            return
         if note.type_on_ready is not None and pin is not None and pin.HAS_AX \
                 and pin.trusted():
             self._start_pin(note, None, note.type_on_ready)
@@ -1709,6 +1731,7 @@ class ClipBridge(rumps.App):
     def _note_failed(self, note, message, seconds, error=False):
         if note.pin is not None:
             self._pin_failed(note)
+        self._release_pane(note)
         if note in self._notes:
             self._notes.remove(note)
         if error:
@@ -1847,6 +1870,8 @@ class ClipBridge(rumps.App):
             # the dictate hotkeys do.
             note.type_on_ready = send
             _debug_line(f'pin in a terminal: typed when ready, send={send}')
+            if pin.front_bundle() == pin.GHOSTTY_APP:
+                self._find_pane(note)
         else:
             self._start_pin(note, None, send)
 
@@ -1873,6 +1898,95 @@ class ClipBridge(rumps.App):
             last.dictate = True
         else:
             self._toggle_record(None)
+
+    # ── Ghostty panes ──────────────────────────────────────────────────────
+    # A pin hotkey pressed in Ghostty before the transcript exists ties the
+    # note to the focused pane: its tab title shows the note until the
+    # transcript is pasted into that pane, wherever you have gone since.
+
+    def _pane_notes(self, pane_id=None):
+        return [n for n in self._notes
+                if n.pane_found is not None and n.pane is not None
+                and (pane_id is None or n.pane.id == pane_id)]
+
+    def _find_pane(self, note):
+        found = threading.Event()
+        note.pane_found = found
+        number = len([n for n in self._notes
+                      if n.pane_found is not None and n is not note]) + 1
+
+        def run():
+            pane = pin.GhosttyPane.front()
+            if pane is not None:
+                pane.number = number
+                pane.mark('recording' if note.state == 'recording'
+                          else 'transcribing')
+            note.pane = pane
+            found.set()
+            _debug_line(f'ghostty pane for note: {pane.id if pane else None}')
+        threading.Thread(target=run, daemon=True).start()
+
+    def _mark_pane(self, note):
+        found = note.pane_found
+        if found is None:
+            return
+
+        def run():
+            found.wait(10)
+            if note.pane is not None and note.state == 'transcribing':
+                note.pane.mark('transcribing')
+        threading.Thread(target=run, daemon=True).start()
+
+    def _release_pane(self, note):
+        """Give the pane's tab its title back, or to the next note going
+        to the same pane. Main thread."""
+        found, note.pane_found = note.pane_found, None
+        if found is None:
+            return
+
+        def run():
+            found.wait(10)
+            pane = note.pane
+            if pane is None:
+                return
+            others = _on_main_result(lambda: self._pane_notes(pane.id))
+            if others:
+                others[0].pane.mark(others[0].state)
+            else:
+                pane.unmark()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _deliver_to_pane(self, note):
+        """Paste a finished transcript into its Ghostty pane, or type it at
+        the cursor when no pane was found. Main thread."""
+        self._notes.remove(note)
+        self._pinned.append(note)
+        if self._offer_note is note:
+            self._offer_note = None
+        send = bool(note.type_on_ready)
+        note.pin = pin.Pin(None, send)
+        note.pin.number = None
+        note.state = 'delivering'
+        found = note.pane_found
+        note.pane_found = None
+
+        def run():
+            found.wait(10)
+            pane = note.pane
+            if pane is None:
+                result = note.pin.type_now(note.text, None, _debug_line) \
+                    if pin.trusted() else None
+            else:
+                result = pane.deliver(note.text, send, _debug_line)
+                _debug_line(f'ghostty pane {pane.id}: {result}')
+                others = _on_main_result(lambda: self._pane_notes(pane.id))
+                if others:
+                    others[0].pane.mark(others[0].state)
+                else:
+                    pane.unmark()
+            _on_main(self._pin_done, note, result)
+        threading.Thread(target=run, daemon=True).start()
+        self._advance()
 
     def _type_clipboard_fired(self):
         """Type the clipboard's text at the cursor one character at a time.

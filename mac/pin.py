@@ -569,10 +569,127 @@ def _front_pid():
     return front.processIdentifier() if front is not None else None
 
 
+def front_bundle():
+    """The bundle id of the frontmost app, or None."""
+    pid = _front_pid()
+    return _bundle_of(pid) if pid is not None else None
+
+
 def front_is_terminal():
     """Whether the frontmost app is a terminal."""
-    pid = _front_pid()
-    return pid is not None and _bundle_of(pid) in TERMINALS
+    return front_bundle() in TERMINALS
+
+
+# ── Ghostty panes ─────────────────────────────────────────────────────────────
+# Ghostty 1.3 scripts each pane (a "terminal") by a stable id: it can paste
+# text into one, press a key in one, and set its tab's title, all without the
+# pane being in front. So a note goes to the pane it was meant for wherever
+# you have gone since, and the tab title says a note is coming. Through
+# osascript, so the one time Automation prompt holds up a worker thread and
+# not the main one.
+
+GHOSTTY_APP = 'com.mitchellh.ghostty'
+
+
+def _ghostty(lines, *args, timeout=_TAB_TIMEOUT):
+    """stdout of an AppleScript run with args as argv, or None on failure."""
+    cmd = ['osascript']
+    for line in ['on run argv', *lines, 'end run']:
+        cmd += ['-e', line]
+    try:
+        run = subprocess.run(cmd + list(args), capture_output=True,
+                             text=True, encoding='utf-8', timeout=timeout)
+    except Exception:
+        return None
+    return run.stdout.strip() if run.returncode == 0 else None
+
+
+class GhosttyPane:
+    """One Ghostty pane, addressed by its id."""
+
+    def __init__(self, pane_id):
+        self.id = pane_id
+        self.number = 1
+
+    @classmethod
+    def front(cls):
+        """The focused pane of Ghostty's front window when Ghostty is in
+        front, or None, which a refused Automation prompt also comes to."""
+        if front_bundle() != GHOSTTY_APP:
+            return None
+        found = _ghostty(['tell application "Ghostty" to return id of '
+                          'focused terminal of selected tab of front window'],
+                         timeout=_TAB_ASK_SEC)
+        return cls(found) if found else None
+
+    def _title(self, title):
+        return _ghostty(['tell application "Ghostty" to perform action '
+                         '("set_tab_title:" & item 1 of argv) on '
+                         'terminal id (item 2 of argv)'],
+                        title, self.id) is not None
+
+    def mark(self, state):
+        """Put the note and its state in the pane's tab title."""
+        return self._title(f'\U0001f399 note {self.number} · {state}')
+
+    def unmark(self):
+        """Give the tab its own title back."""
+        return self._title('')
+
+    def is_focused(self):
+        if front_bundle() != GHOSTTY_APP:
+            return False
+        return _ghostty(['tell application "Ghostty" to return id of '
+                         'focused terminal of selected tab of front window']) \
+            == self.id
+
+    def _enter(self):
+        return _ghostty(['tell application "Ghostty" to send key "enter" '
+                         'to terminal id (item 1 of argv)'],
+                        self.id) is not None
+
+    def deliver(self, text, send=False, log=None):
+        """Paste text into the pane, then press Return for a note that
+        sends. One of the results listed on Pin, or None when the pane is
+        gone. Off the main thread."""
+        text = flat(text)
+        if _ghostty(['tell application "Ghostty" to input text (item 1 of '
+                     'argv) to terminal id (item 2 of argv)'],
+                    text, self.id) is None:
+            if log:
+                log(f'ghostty pane {self.id}: paste refused')
+            return None
+        if not send:
+            return 'pasted'
+        if not self.is_focused():
+            # its screen cannot be read from here, so give the paste a
+            # moment to land and press Return once
+            time.sleep(0.5)
+            return 'pressed' if self._enter() else 'unsent'
+        el = _focused()[2]
+        looking_for = _tail(text)
+        read = lambda: _attr(el, 'AXValue') if el is not None else None
+        box = ''
+        deadline = time.time() + _VERIFY_SEC
+        last, since = None, time.time()
+        while time.time() < deadline:
+            time.sleep(0.05)
+            value = read()
+            if not isinstance(value, str):
+                break
+            box = input_box(value)[0]
+            squashed = _squash(box)
+            if looking_for not in squashed and '[Pastedtext' not in squashed:
+                last = None
+                continue
+            if box != last:
+                last, since = box, time.time()
+            elif time.time() - since >= 0.3:
+                break
+        if not self._enter():
+            return 'unsent'
+        return 'sent' if _sent_from_box(read, self._enter, looking_for, box) \
+            else 'pressed'
 
 
 def _index(value, u16):

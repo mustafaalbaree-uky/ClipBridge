@@ -196,6 +196,7 @@ fetch_model() {
 build_app() {
     step '6 of 6  Building ClipBridge'
     cd "$SRC/mac"
+    say 'A few minutes.'
     if [ -d .venv ]; then
         if .venv/bin/python3 -c 'import sys' >/dev/null 2>&1; then
             # an update can bring a new package with it
@@ -206,7 +207,6 @@ build_app() {
             rm -rf .venv
         fi
     fi
-    say 'A few minutes.'
     : > "$DATA/.install-started"
     local mode='--install'
     if [ -n "${CLIPBRIDGE_BUILD_ONLY:-}" ]; then mode=''; fi

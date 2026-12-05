@@ -569,6 +569,12 @@ def _front_pid():
     return front.processIdentifier() if front is not None else None
 
 
+def front_is_terminal():
+    """Whether the frontmost app is a terminal."""
+    pid = _front_pid()
+    return pid is not None and _bundle_of(pid) in TERMINALS
+
+
 def _index(value, u16):
     """The Python index in value of an accessibility offset."""
     return len(value.encode('utf-16-le')[:u16 * 2].decode('utf-16-le', 'ignore'))

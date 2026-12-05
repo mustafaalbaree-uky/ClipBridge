@@ -1024,7 +1024,7 @@ class _Note:
     """One voice note between the hotkey and the clipboard, with the pill
     that shows where it is."""
     __slots__ = ('pill', 'state', 'text', 'held', 'pin', 'missed', 'dictate',
-                 'stopped_at')
+                 'stopped_at', 'type_on_ready')
 
     def __init__(self, pill):
         self.pill  = pill
@@ -1039,6 +1039,9 @@ class _Note:
         # transcript lands, True when Return follows. None otherwise.
         self.dictate = None
         self.stopped_at = 0.0   # when a dictate hotkey stopped it
+        # a pin hotkey pressed in a terminal before the transcript existed:
+        # typed at the cursor when it lands, True when Return follows
+        self.type_on_ready = None
 
 
 class _NoPill:
@@ -1674,6 +1677,10 @@ class ClipBridge(rumps.App):
             return
         note.text  = text
         note.state = 'ready'
+        if note.type_on_ready is not None and pin is not None and pin.HAS_AX \
+                and pin.trusted():
+            self._start_pin(note, None, note.type_on_ready)
+            return
         if note.dictate is not None and pin is not None and pin.HAS_AX:
             wait = note.stopped_at + DICTATE_DOUBLE_SEC - time.time()
             if wait > 0:
@@ -1832,6 +1839,14 @@ class ClipBridge(rumps.App):
         elif not pin.trusted():
             pin.trusted(prompt=True)
             self._hud_flash('Accessibility is off for ClipBridge.')
+        elif note.state in ('recording', 'transcribing') and \
+                pin.front_is_terminal():
+            # No marker in a terminal: the swap waits for Claude Code's
+            # screen to hold still and can run out the full wait, leaving the
+            # transcript stranded. Type it at the cursor once it lands, as
+            # the dictate hotkeys do.
+            note.type_on_ready = send
+            _debug_line(f'pin in a terminal: typed when ready, send={send}')
         else:
             self._start_pin(note, None, send)
 

@@ -607,10 +607,15 @@ def _ghostty(lines, *args, timeout=_TAB_TIMEOUT):
 class GhosttyPane:
     """One Ghostty pane, addressed by its id."""
 
+    # the marker ClipBridge typed last into each pane, by pane id
+    _last_marker = {}
+
     def __init__(self, pane_id, pid=None):
         self.id = pane_id
         self.pid = pid          # Ghostty's process, for reading the screen
         self.number = 1
+        self._seen = None       # the input box as last read while in view
+        self._watching = False
 
     @classmethod
     def front(cls):
@@ -663,6 +668,56 @@ class GhosttyPane:
         return _ghostty(['tell application "Ghostty" to input text (item 1 of '
                          'argv) to terminal id (item 2 of argv)'],
                         text, self.id) is not None
+
+    def put_marker(self, marker):
+        """Paste marker at the cursor, then keep reading the input box while
+        the pane is in view until swap takes over, so swap knows whether
+        the marker was still last in the box when you left the pane."""
+        if not self.paste(marker):
+            return False
+        GhosttyPane._last_marker[self.id] = marker
+        self._watching = True
+
+        def run():
+            while self._watching:
+                self._look()
+                time.sleep(0.25)
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    def stop_watch(self):
+        self._watching = False
+
+    def _look(self):
+        """The input box, kept in _seen when it could be read."""
+        box = self._box()
+        if box is not None:
+            self._seen = box
+        return box
+
+    def _left_at_marker(self, marker, find):
+        """Whether the box last read in view ended with marker, and marker
+        is the last one typed into this pane. Nothing types into a pane out
+        of view, so the cursor is still right after it."""
+        seen = self._seen
+        if seen is None or GhosttyPane._last_marker.get(self.id) != marker:
+            return False
+        found = list(find.finditer(seen))
+        return bool(found) and not seen[found[-1].end():].strip()
+
+    def _swap_blind(self, marker, text, send, log=None):
+        """Swap marker for text while the pane is out of view, from the
+        cursor sitting right after the marker."""
+        if log:
+            log(f'ghostty pane {self.id}: swap out of view')
+        if not self.keys('backspace', len(marker)):
+            return 'hook'
+        GhosttyPane._last_marker.pop(self.id, None)
+        if not self.paste(flat(text)):
+            return None         # marker gone, transcript back to the clipboard
+        if not send:
+            return 'pasted'
+        return 'sent' if self._enter() else 'unsent'
 
     def keys(self, name, times=1):
         if times <= 0:
@@ -785,11 +840,15 @@ class GhosttyPane:
         deadline = time.time() + wait_sec
         find = self._marker_re(marker)
         last, since, tries = None, time.time(), 0
+        self._watching = False
         while time.time() < deadline:
             if gone is not None and gone():
                 return 'hook'
             time.sleep(0.2)
-            box = self._box()
+            box = self._look()
+            if box is None and self._left_at_marker(marker, find) \
+                    and not self.is_current():
+                return self._swap_blind(marker, text, send, log)
             if box is None or not find.search(box):
                 last = None
                 continue

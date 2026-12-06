@@ -53,6 +53,9 @@ The send hotkey (default ctrl+alt+c) pins the same way and then presses
 Return once the transcript is in, so a prompt dictated into Claude Code or a
 chat box goes out on its own. In Terminal it reaches the tab it was pinned in
 through AppleScript, so the window can be behind others by then.
+In Ghostty it reaches the pane it was pinned in the same way, out of view,
+as long as the marker was still the last thing in that pane's input box when
+you left it.
 
 The type clipboard hotkey (type_clipboard_hotkey, off unless set) types
 whatever text is on the clipboard at the cursor, one character per
@@ -1918,7 +1921,7 @@ class ClipBridge(rumps.App):
 
         def run():
             pane = pin.GhosttyPane.front()
-            if pane is not None and pane.paste(marker):
+            if pane is not None and pane.put_marker(marker):
                 pane.number = number
                 note.pane_pin = (number, marker)
                 _write_pin(number, 'pending')
@@ -1955,6 +1958,7 @@ class ClipBridge(rumps.App):
             pane = note.pane
             if pane is None:
                 return
+            pane.stop_watch()
             if note.pane_pin is not None:
                 # the marker stays in the box; the hook says what happened
                 _write_pin(note.pane_pin[0], 'failed', waiting=True)

@@ -105,8 +105,19 @@ Config search order: ~/.clipbridge/config.json, then config.json next to
 the repo root. See config.example.json.
 """
 import json
+import os
 import subprocess
 import sys
+
+# The built app's launcher points PYTHONHOME and PYTHONPATH at the bundle so
+# its own interpreter can start. Every process the app starts inherits them,
+# including an app that osascript launches (tell application "Ghostty" starts
+# Ghostty when it is not running), and any Python run from there then looks
+# for its standard library inside ClipBridge and fails. The interpreter is up
+# by now, so they are dropped before anything else is started.
+for _var in ('PYTHONHOME', 'PYTHONPATH', 'PYTHONUNBUFFERED',
+             'PYTHONDONTWRITEBYTECODE'):
+    os.environ.pop(_var, None)
 import threading
 import time
 import tempfile
